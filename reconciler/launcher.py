@@ -156,7 +156,7 @@ class OpenMPILauncherAdapter(LauncherAdapter):
     def compile(self, plan: LaunchPlan, spec, *, node_ips: dict[str, str],
                 workdir: str, image: str, mca: dict[str, str] | None = None,
                 rsh_agent: str | None = None, no_tree_spawn: bool = False,
-                container_argv=None, node_ifaces: dict[str, str] | None = None,
+                allow_run_as_root: bool = False, container_argv=None, node_ifaces: dict[str, str] | None = None,
                 gpu_vendors: dict[str, str] | None = None) -> LauncherRendering:
         from .adapter import container_argv as default_container_argv
         build_argv = container_argv or default_container_argv
@@ -253,6 +253,9 @@ class OpenMPILauncherAdapter(LauncherAdapter):
             argv += ["--mca", "plm_rsh_agent", rsh_agent]
         if no_tree_spawn:
             argv += ["--mca", "plm_rsh_no_tree_spawn", "1"]
+        if allow_run_as_root:
+            # See adapter.static_ssh_mpirun_kwargs: a root-login head.
+            argv.append("--allow-run-as-root")
 
         files = {APPFILE: "\n".join(appfile_lines) + "\n", **files_extra}
         if rankfile_lines:

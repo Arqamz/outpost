@@ -624,9 +624,33 @@ def fabric_if_include(nodes: list[NodeRecord]) -> tuple[str, str]:
     return ",".join(subnets), oob
 
 
+def static_ssh_mpirun_kwargs(head: "NodeRecord") -> dict:
+    """How mpirun on a static-ssh HEAD reaches its siblings, and whether it may
+    run as root.
+
+    A static-ssh box never gets the libvirt fabric's key, so mpirun needs the
+    node's own credential (the SAME key named in node.ssh_key, staged at
+    ~/.ssh/<basename> ON the head) to reach its siblings over their mpi_ip, with
+    tree spawn off so every launch originates from the head.
+
+    Cloud GPU images log in as root (DigitalOcean droplets have no other user),
+    and OpenMPI refuses to start as root unless told it may: every multi-node
+    job on such a box exited 1 with "mpirun has detected an attempt to run as
+    root" before a rank started (two MI325X droplets, 2026-11-24). The flag is
+    passed only when the head's login user IS root, so a non-root fabric keeps
+    OpenMPI's guard."""
+    user = head.ssh_user or SSH_USER
+    agent = (f"ssh -i ~/.ssh/{os.path.basename(head.ssh_key or 'id_rsa')} "
+             f"-o IdentitiesOnly=yes -o StrictHostKeyChecking=no "
+             f"-o UserKnownHostsFile=/dev/null -l {user}")
+    return {"rsh_agent": agent, "no_tree_spawn": True,
+            "allow_run_as_root": user == "root"}
+
+
 def mpirun_argv(np: int, hostfile: str, btl_if_include: str, oob_if_include: str,
                 per_rank_argv: list[str], rsh_agent: str | None = None,
-                no_tree_spawn: bool = False, env_vars: dict[str, str] | None = None) -> list[str]:
+                no_tree_spawn: bool = False, env_vars: dict[str, str] | None = None,
+                allow_run_as_root: bool = False) -> list[str]:
     """Wrap a per-rank container argv (from container_argv) in mpirun, one rank
     per claimed node (--map-by node) over the cluster's own TCP fabric — the MCA
     if_include options (see fabric_if_include) keep mpirun off any other interface.
@@ -644,7 +668,9 @@ def mpirun_argv(np: int, hostfile: str, btl_if_include: str, oob_if_include: str
     its own device-selection mechanism those MCA params never reach (see
     _node_iface); passing UCX_NET_DEVICES/UCX_TLS here is this path's
     counterpart of the per-rank env injection _run_planned's launcher.compile()
-    already does."""
+    already does.
+
+    allow_run_as_root: see static_ssh_mpirun_kwargs."""
     argv = [
         "mpirun", "-np", str(np), "--hostfile", hostfile, "--map-by", "node",
         "--mca", "btl", "tcp,self",
@@ -655,6 +681,8 @@ def mpirun_argv(np: int, hostfile: str, btl_if_include: str, oob_if_include: str
         argv += ["--mca", "plm_rsh_agent", rsh_agent]
     if no_tree_spawn:
         argv += ["--mca", "plm_rsh_no_tree_spawn", "1"]
+    if allow_run_as_root:
+        argv.append("--allow-run-as-root")
     for k, v in (env_vars or {}).items():
         argv += ["-x", f"{k}={v}"]
     return argv + per_rank_argv
@@ -1404,10 +1432,7 @@ class LibvirtAdapter(ProviderAdapter):
         # sibling's mpi_ip).
         mpirun_kwargs: dict = {}
         if head.provider == "static-ssh":
-            agent = (f"ssh -i ~/.ssh/{os.path.basename(head.ssh_key or 'id_rsa')} "
-                     f"-o IdentitiesOnly=yes -o StrictHostKeyChecking=no "
-                     f"-o UserKnownHostsFile=/dev/null -l {head.ssh_user or SSH_USER}")
-            mpirun_kwargs = {"rsh_agent": agent, "no_tree_spawn": True}
+            mpirun_kwargs = static_ssh_mpirun_kwargs(head)
         if len(nodes) > 1:
             # btl/oob_tcp_if_include (above) only pins the classic TCP BTL/OOB
             # planes; an HPC-X image's UCX/UCC transport has its own device
@@ -1471,10 +1496,7 @@ class LibvirtAdapter(ProviderAdapter):
             # Convention: the SAME key named in node.ssh_key must also be
             # staged at ~/.ssh/<basename> ON the head (see
             # docs/09-multi-machine-cluster.md) — scp it there once per node.
-            agent = (f"ssh -i ~/.ssh/{os.path.basename(head.ssh_key or 'id_rsa')} "
-                     f"-o IdentitiesOnly=yes -o StrictHostKeyChecking=no "
-                     f"-o UserKnownHostsFile=/dev/null -l {head.ssh_user or SSH_USER}")
-            compile_kwargs = {"rsh_agent": agent, "no_tree_spawn": True}
+            compile_kwargs = static_ssh_mpirun_kwargs(head)
         if len(nodes) > 1:
             # Cross-node MPI: pin BOTH transport families to the real cluster
             # fabric, not just whichever interface each library auto-selects.
