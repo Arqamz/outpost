@@ -231,8 +231,10 @@ class Reconciler:
     def tick(self) -> int:
         """Advance every actionable job by one phase, CONCURRENTLY — one worker
         thread per job (capped at self.max_workers). A slow job's phase call
-        (a real 10-20 minute apptainer/mpirun run) blocks only its own thread;
-        every other job's phase for this tick proceeds without waiting on it."""
+        (a real 10-20 minute apptainer/mpirun run) blocks only its own thread
+        within the tick, but tick() returns only once EVERY phase has, so the
+        next tick waits for the slowest. That suits `reconcile --once` and the
+        tests; the long-running loop uses pump(), which has no such barrier."""
         jobs = [j for j in self.store.list_jobs() if JobState(j.state) not in JOB_TERMINAL]
         if not jobs:
             return 0
@@ -282,11 +284,43 @@ class Reconciler:
             self._fail(job, f"{type(e).__name__}: {e}")
             return True
 
-    def run_forever(self, interval: float = 2.0) -> None:
+    def pump(self, pool: concurrent.futures.Executor,
+             inflight: dict[str, concurrent.futures.Future]) -> int:
+        """One non-blocking pass of the loop: reap the phase calls that finished,
+        then start a phase call for every actionable job that has none running.
+        Returns how many jobs the reaped calls moved.
+
+        tick() is a barrier: its pool is joined before it returns, so the next
+        tick, and with it a job submitted meanwhile or the teardown of a job whose
+        run just ended, waits for the SLOWEST phase in flight (a 20 minute
+        training run held a 2 minute benchmark's teardown, and every new
+        submission, for those 20 minutes). Here a job's next phase starts as soon
+        as its own previous one returns, whatever the others are doing."""
+        moved = 0
+        for job_id, fut in list(inflight.items()):
+            if fut.done():
+                del inflight[job_id]
+                if fut.result():  # _advance_one never raises
+                    moved += 1
+        # Every actionable job is queued, never just the first max_workers: the
+        # pool bounds concurrency and runs the overflow FIFO. Capping here handed
+        # every slot, every pass, to the same head-of-list jobs waiting for
+        # capacity, and a runnable job behind them never started.
+        for job in self.store.list_jobs():
+            if job.job_id in inflight or JobState(job.state) in JOB_TERMINAL:
+                continue
+            inflight[job.job_id] = pool.submit(self._advance_one, job)
+        return moved
+
+    def run_forever(self, interval: float = 2.0, stop=None) -> None:
+        """Drive every job until `stop` (a threading.Event, for tests) is set.
+        Sleeps `interval` only after a pass that moved nothing, as tick() did."""
         self.log(f"[reconciler] loop start (execute={self.execute}, adapters={sorted(self.adapters)})")
-        while True:
-            if self.tick() == 0:
-                time.sleep(interval)
+        inflight: dict[str, concurrent.futures.Future] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            while stop is None or not stop.is_set():
+                if self.pump(pool, inflight) == 0:
+                    time.sleep(interval)
 
     def _advance(self, job: JobRecord) -> bool:
         state = JobState(job.state)

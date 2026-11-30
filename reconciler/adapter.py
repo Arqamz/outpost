@@ -58,6 +58,10 @@ REPO_ROOT = os.environ.get("CLUSTER_ROOT") or os.path.dirname(os.path.dirname(os
 LIBVIRT_DIR = os.path.join(REPO_ROOT, "infra", "libvirt")
 ANSIBLE_DIR = os.path.join(REPO_ROOT, "infra", "ansible")
 RUNS_DIR = os.path.join(REPO_ROOT, ".var", "runs")   # per-job host workdirs
+# Remote drop-zone copy (LibvirtAdapter.collect): attempts, and the base of a
+# linear backoff between them, for a transient ssh failure on the copy.
+COLLECT_ATTEMPTS = int(os.environ.get("CLUSTER_COLLECT_ATTEMPTS", "4"))
+COLLECT_RETRY_SECONDS = float(os.environ.get("CLUSTER_COLLECT_RETRY_SECONDS", "10"))
 LOGS_DIR = os.path.join(REPO_ROOT, ".var", "logs")   # replay transcripts (gitignored)
 SIF_CACHE_DIR = os.path.join(REPO_ROOT, ".var", "sif-cache")  # docker://→SIF, keyed by digest
 
@@ -624,9 +628,33 @@ def fabric_if_include(nodes: list[NodeRecord]) -> tuple[str, str]:
     return ",".join(subnets), oob
 
 
+def static_ssh_mpirun_kwargs(head: "NodeRecord") -> dict:
+    """How mpirun on a static-ssh HEAD reaches its siblings, and whether it may
+    run as root.
+
+    A static-ssh box never gets the libvirt fabric's key, so mpirun needs the
+    node's own credential (the SAME key named in node.ssh_key, staged at
+    ~/.ssh/<basename> ON the head) to reach its siblings over their mpi_ip, with
+    tree spawn off so every launch originates from the head.
+
+    Cloud GPU images log in as root (DigitalOcean droplets have no other user),
+    and OpenMPI refuses to start as root unless told it may: every multi-node
+    job on such a box exited 1 with "mpirun has detected an attempt to run as
+    root" before a rank started (two MI325X droplets, 2026-11-24). The flag is
+    passed only when the head's login user IS root, so a non-root fabric keeps
+    OpenMPI's guard."""
+    user = head.ssh_user or SSH_USER
+    agent = (f"ssh -i ~/.ssh/{os.path.basename(head.ssh_key or 'id_rsa')} "
+             f"-o IdentitiesOnly=yes -o StrictHostKeyChecking=no "
+             f"-o UserKnownHostsFile=/dev/null -l {user}")
+    return {"rsh_agent": agent, "no_tree_spawn": True,
+            "allow_run_as_root": user == "root"}
+
+
 def mpirun_argv(np: int, hostfile: str, btl_if_include: str, oob_if_include: str,
                 per_rank_argv: list[str], rsh_agent: str | None = None,
-                no_tree_spawn: bool = False, env_vars: dict[str, str] | None = None) -> list[str]:
+                no_tree_spawn: bool = False, env_vars: dict[str, str] | None = None,
+                allow_run_as_root: bool = False) -> list[str]:
     """Wrap a per-rank container argv (from container_argv) in mpirun, one rank
     per claimed node (--map-by node) over the cluster's own TCP fabric — the MCA
     if_include options (see fabric_if_include) keep mpirun off any other interface.
@@ -644,7 +672,9 @@ def mpirun_argv(np: int, hostfile: str, btl_if_include: str, oob_if_include: str
     its own device-selection mechanism those MCA params never reach (see
     _node_iface); passing UCX_NET_DEVICES/UCX_TLS here is this path's
     counterpart of the per-rank env injection _run_planned's launcher.compile()
-    already does."""
+    already does.
+
+    allow_run_as_root: see static_ssh_mpirun_kwargs."""
     argv = [
         "mpirun", "-np", str(np), "--hostfile", hostfile, "--map-by", "node",
         "--mca", "btl", "tcp,self",
@@ -655,6 +685,8 @@ def mpirun_argv(np: int, hostfile: str, btl_if_include: str, oob_if_include: str
         argv += ["--mca", "plm_rsh_agent", rsh_agent]
     if no_tree_spawn:
         argv += ["--mca", "plm_rsh_no_tree_spawn", "1"]
+    if allow_run_as_root:
+        argv.append("--allow-run-as-root")
     for k, v in (env_vars or {}).items():
         argv += ["-x", f"{k}={v}"]
     return argv + per_rank_argv
@@ -1404,10 +1436,7 @@ class LibvirtAdapter(ProviderAdapter):
         # sibling's mpi_ip).
         mpirun_kwargs: dict = {}
         if head.provider == "static-ssh":
-            agent = (f"ssh -i ~/.ssh/{os.path.basename(head.ssh_key or 'id_rsa')} "
-                     f"-o IdentitiesOnly=yes -o StrictHostKeyChecking=no "
-                     f"-o UserKnownHostsFile=/dev/null -l {head.ssh_user or SSH_USER}")
-            mpirun_kwargs = {"rsh_agent": agent, "no_tree_spawn": True}
+            mpirun_kwargs = static_ssh_mpirun_kwargs(head)
         if len(nodes) > 1:
             # btl/oob_tcp_if_include (above) only pins the classic TCP BTL/OOB
             # planes; an HPC-X image's UCX/UCC transport has its own device
@@ -1471,10 +1500,7 @@ class LibvirtAdapter(ProviderAdapter):
             # Convention: the SAME key named in node.ssh_key must also be
             # staged at ~/.ssh/<basename> ON the head (see
             # docs/09-multi-machine-cluster.md) — scp it there once per node.
-            agent = (f"ssh -i ~/.ssh/{os.path.basename(head.ssh_key or 'id_rsa')} "
-                     f"-o IdentitiesOnly=yes -o StrictHostKeyChecking=no "
-                     f"-o UserKnownHostsFile=/dev/null -l {head.ssh_user or SSH_USER}")
-            compile_kwargs = {"rsh_agent": agent, "no_tree_spawn": True}
+            compile_kwargs = static_ssh_mpirun_kwargs(head)
         if len(nodes) > 1:
             # Cross-node MPI: pin BOTH transport families to the real cluster
             # fabric, not just whichever interface each library auto-selects.
@@ -1602,10 +1628,25 @@ class LibvirtAdapter(ProviderAdapter):
                    [f"rm -f {remote_workdir}/*.sif {remote_workdir}/hostfile"],
                    job_id, check=False)
         user, key = node_ssh_id(head)
-        run_logged(["scp", "-i", key, "-o", "StrictHostKeyChecking=no",
-                   "-o", "UserKnownHostsFile=/dev/null", *ssh_keepalive_opts(), "-r",
-                   f"{user}@{head.ip}:{remote_workdir}/.", dest], job_id, check=False)
-        return dest
+        # stdout.log is the drop-zone's one guaranteed artifact, and the remote
+        # workdir is the only copy of it. A copy that failed must therefore never
+        # pass for an empty result: seen live 2026-11-25, one transient "No route
+        # to host" on a DO droplet made scp exit 255 here, the job went on to
+        # `promoted`, and its drop-zone was empty. Retry a transient failure, and
+        # refuse (fail the job, leaving the remote copy in place) if it persists.
+        for attempt in range(1, COLLECT_ATTEMPTS + 1):
+            rc = run_logged(["scp", "-i", key, "-o", "StrictHostKeyChecking=no",
+                             "-o", "UserKnownHostsFile=/dev/null", *ssh_keepalive_opts(),
+                             "-r", f"{user}@{head.ip}:{remote_workdir}/.", dest],
+                            job_id, check=False)
+            if os.path.isfile(os.path.join(dest, "stdout.log")):
+                return dest
+            if attempt < COLLECT_ATTEMPTS:
+                time.sleep(COLLECT_RETRY_SECONDS * attempt)
+        raise RuntimeError(
+            f"collect: stdout.log never arrived from {head.name}:{remote_workdir} "
+            f"after {COLLECT_ATTEMPTS} attempts (last scp exit {rc}); the result is "
+            "still on the node")
 
     def probe_topology(self, node, job_id):
         # Same ssh reachability provision()/bootstrap() already proved for
