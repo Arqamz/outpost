@@ -53,8 +53,10 @@ collected. See `docs/04-job-lifecycle.md` and `docs/06-interface-contract.md`.
 - Reconciler defaults to **dry-run** (`NullAdapter`); `--execute` uses real adapters.
 - A job that can't get capacity **waits and retries** (not an immediate failure)
   up to `CLUSTER_CAPACITY_WAIT_TIMEOUT` (default 600s), then fails cleanly. Jobs
-  advance **concurrently** within a tick (thread pool, `CLUSTER_RECONCILE_WORKERS`,
-  default 8) — a slow job's phase never blocks other jobs' progress.
+  advance **concurrently** (thread pool, `CLUSTER_RECONCILE_WORKERS`, default 8):
+  the daemon loop (`pump()`) starts each job's next phase as soon as its own
+  previous one returns, so a slow job's phase never blocks other jobs' progress
+  (`tick()`/`--once` joins its pool, i.e. waits for the slowest phase).
 
 ## Layout
 
@@ -235,11 +237,15 @@ interface and advertise unreachable wifi/docker addrs → MPI hangs). Live-
 verified end to end: `job.hybrid.cuda.example.yaml` (VM CPU rank → host RTX
 GPU rank, `y=a*x+b`) reached `promoted`, `max |error| 0`.
 
-**Jobs advance concurrently**, not one at a time: `tick()` runs each active
-job's phase on its own worker thread (capped at `CLUSTER_RECONCILE_WORKERS`,
-default 8), and per-job node loops (provisioning/tearing down N nodes) are
-themselves parallelized across those N nodes. A 10-20 minute real workload on
-one job never blocks any other job's progress.
+**Jobs advance concurrently**, not one at a time: each active job's phase runs
+on its own worker thread (capped at `CLUSTER_RECONCILE_WORKERS`, default 8), and
+per-job node loops (provisioning/tearing down N nodes) are themselves
+parallelized across those N nodes. `reconcile` (the daemon) drives jobs with
+`pump()`, which has no barrier: a 10-20 minute real workload on one job never
+blocks any other job's progress, nor a job submitted meanwhile. `tick()` (used by
+`--once` and the tests) DOES join its pool, so under a tick loop the next tick
+waits for the slowest phase in flight; that was the daemon's behaviour until
+2026-11-25 (tests/test_loop_no_barrier.py).
 
 ## Scheduling
 
