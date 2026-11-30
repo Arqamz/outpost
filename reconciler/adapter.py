@@ -58,6 +58,10 @@ REPO_ROOT = os.environ.get("CLUSTER_ROOT") or os.path.dirname(os.path.dirname(os
 LIBVIRT_DIR = os.path.join(REPO_ROOT, "infra", "libvirt")
 ANSIBLE_DIR = os.path.join(REPO_ROOT, "infra", "ansible")
 RUNS_DIR = os.path.join(REPO_ROOT, ".var", "runs")   # per-job host workdirs
+# Remote drop-zone copy (LibvirtAdapter.collect): attempts, and the base of a
+# linear backoff between them, for a transient ssh failure on the copy.
+COLLECT_ATTEMPTS = int(os.environ.get("CLUSTER_COLLECT_ATTEMPTS", "4"))
+COLLECT_RETRY_SECONDS = float(os.environ.get("CLUSTER_COLLECT_RETRY_SECONDS", "10"))
 LOGS_DIR = os.path.join(REPO_ROOT, ".var", "logs")   # replay transcripts (gitignored)
 SIF_CACHE_DIR = os.path.join(REPO_ROOT, ".var", "sif-cache")  # docker://→SIF, keyed by digest
 
@@ -1624,10 +1628,25 @@ class LibvirtAdapter(ProviderAdapter):
                    [f"rm -f {remote_workdir}/*.sif {remote_workdir}/hostfile"],
                    job_id, check=False)
         user, key = node_ssh_id(head)
-        run_logged(["scp", "-i", key, "-o", "StrictHostKeyChecking=no",
-                   "-o", "UserKnownHostsFile=/dev/null", *ssh_keepalive_opts(), "-r",
-                   f"{user}@{head.ip}:{remote_workdir}/.", dest], job_id, check=False)
-        return dest
+        # stdout.log is the drop-zone's one guaranteed artifact, and the remote
+        # workdir is the only copy of it. A copy that failed must therefore never
+        # pass for an empty result: seen live 2026-11-25, one transient "No route
+        # to host" on a DO droplet made scp exit 255 here, the job went on to
+        # `promoted`, and its drop-zone was empty. Retry a transient failure, and
+        # refuse (fail the job, leaving the remote copy in place) if it persists.
+        for attempt in range(1, COLLECT_ATTEMPTS + 1):
+            rc = run_logged(["scp", "-i", key, "-o", "StrictHostKeyChecking=no",
+                             "-o", "UserKnownHostsFile=/dev/null", *ssh_keepalive_opts(),
+                             "-r", f"{user}@{head.ip}:{remote_workdir}/.", dest],
+                            job_id, check=False)
+            if os.path.isfile(os.path.join(dest, "stdout.log")):
+                return dest
+            if attempt < COLLECT_ATTEMPTS:
+                time.sleep(COLLECT_RETRY_SECONDS * attempt)
+        raise RuntimeError(
+            f"collect: stdout.log never arrived from {head.name}:{remote_workdir} "
+            f"after {COLLECT_ATTEMPTS} attempts (last scp exit {rc}); the result is "
+            "still on the node")
 
     def probe_topology(self, node, job_id):
         # Same ssh reachability provision()/bootstrap() already proved for
